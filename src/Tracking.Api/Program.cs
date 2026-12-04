@@ -1,13 +1,18 @@
 
-using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
+using Tracking.Api.Data;
+using Tracking.Api.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
-var app = builder.Build();
+// Dang ky SQL Server va Entity Framework Core
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseSqlServer(
+        builder.Configuration.GetConnectionString("DefaultConnection")
+    )
+);
 
-// Kho dữ liệu tạm thời
-var shipments = new ConcurrentDictionary<string, Shipment>(
-    StringComparer.OrdinalIgnoreCase);
+var app = builder.Build();
 
 var allowedStatuses = new[]
 {
@@ -18,25 +23,29 @@ var allowedStatuses = new[]
     "Failed"
 };
 
-// Trang kiểm tra API
+// Kiem tra Tracking API
 app.MapGet("/", () =>
 {
     return Results.Ok(new
     {
         service = "Parcel Tracking API",
         status = "Running",
-        version = "1.0"
+        database = "SQL Server",
+        version = "2.0"
     });
 });
 
-// 1. Tạo bưu gửi
-app.MapPost("/shipments", (CreateShipmentRequest request) =>
+// 1. TAO BUU GUI
+app.MapPost("/shipments",
+    async Task<IResult> (
+        CreateShipmentRequest request,
+        AppDbContext db) =>
 {
     if (string.IsNullOrWhiteSpace(request.Sender) ||
         string.IsNullOrWhiteSpace(request.Recipient) ||
         string.IsNullOrWhiteSpace(request.Location))
     {
-        return (IResult)Results.BadRequest(new
+        return Results.BadRequest(new
         {
             message = "Vui long nhap day du thong tin."
         });
@@ -47,9 +56,11 @@ app.MapPost("/shipments", (CreateShipmentRequest request) =>
     do
     {
         trackingCode =
-            $"PS{DateTimeOffset.UtcNow:yyyyMMddHHmmss}{Random.Shared.Next(1000, 10000)}";
+            $"PS{DateTimeOffset.UtcNow:yyyyMMddHHmmss}"
+            + Random.Shared.Next(1000, 10000);
     }
-    while (shipments.ContainsKey(trackingCode));
+    while (await db.Shipments.AnyAsync(
+        s => s.TrackingCode == trackingCode));
 
     var now = DateTimeOffset.UtcNow;
 
@@ -60,59 +71,64 @@ app.MapPost("/shipments", (CreateShipmentRequest request) =>
         Recipient = request.Recipient.Trim(),
         CurrentStatus = "Created",
         CurrentLocation = request.Location.Trim(),
-        CreatedAt = now,
-        History = new List<ShipmentEvent>
-        {
-            new ShipmentEvent(
-                "Created",
-                request.Location.Trim(),
-                now,
-                "Buu gui moi duoc tao."
-            )
-        }
+        CreatedAt = now
     };
 
-    if (!shipments.TryAdd(trackingCode, shipment))
+    shipment.History.Add(new ShipmentEvent
     {
-        return (IResult)Results.Problem(
-            "Khong the tao buu gui.");
-    }
+        Status = "Created",
+        Location = request.Location.Trim(),
+        OccurredAt = now,
+        Description = "Buu gui moi duoc tao."
+    });
 
-    app.Logger.LogInformation(
-        "Created shipment {TrackingCode}",
-        trackingCode);
+    db.Shipments.Add(shipment);
 
-    return (IResult)Results.Created(
+    await db.SaveChangesAsync();
+
+    return Results.Created(
         $"/shipments/{trackingCode}",
         shipment);
 });
 
-// 2. Tra cuu buu gui
-app.MapGet(
-    "/shipments/{trackingCode}",
-    (string trackingCode) =>
+// 2. TRA CUU BUU GUI
+app.MapGet("/shipments/{trackingCode}",
+    async Task<IResult> (
+        string trackingCode,
+        AppDbContext db) =>
 {
-    if (!shipments.TryGetValue(
-        trackingCode, out var shipment))
+    var shipment = await db.Shipments
+        .Include(s => s.History)
+        .AsNoTracking()
+        .FirstOrDefaultAsync(
+            s => s.TrackingCode == trackingCode);
+
+    if (shipment == null)
     {
-        return (IResult)Results.NotFound(new
+        return Results.NotFound(new
         {
             message = "Khong tim thay buu gui."
         });
     }
 
-    return (IResult)Results.Ok(shipment);
+    return Results.Ok(shipment);
 });
 
-// 3. Cap nhat trang thai buu gui
-app.MapPost(
-    "/shipments/{trackingCode}/events",
-    (string trackingCode, AddShipmentEventRequest request) =>
+// 3. CAP NHAT TRANG THAI BUU GUI
+app.MapPost("/shipments/{trackingCode}/events",
+    async Task<IResult> (
+        string trackingCode,
+        AddShipmentEventRequest request,
+        AppDbContext db) =>
 {
-    if (!shipments.TryGetValue(
-        trackingCode, out var shipment))
+    var shipment = await db.Shipments
+        .Include(s => s.History)
+        .FirstOrDefaultAsync(
+            s => s.TrackingCode == trackingCode);
+
+    if (shipment == null)
     {
-        return (IResult)Results.NotFound(new
+        return Results.NotFound(new
         {
             message = "Khong tim thay buu gui."
         });
@@ -121,12 +137,12 @@ app.MapPost(
     var status = allowedStatuses.FirstOrDefault(
         s => string.Equals(
             s,
-            request.Status,
+            request.Status?.Trim(),
             StringComparison.OrdinalIgnoreCase));
 
     if (status == null)
     {
-        return (IResult)Results.BadRequest(new
+        return Results.BadRequest(new
         {
             message = "Trang thai khong hop le."
         });
@@ -134,86 +150,62 @@ app.MapPost(
 
     if (string.IsNullOrWhiteSpace(request.Location))
     {
-        return (IResult)Results.BadRequest(new
+        return Results.BadRequest(new
         {
             message = "Vi tri khong duoc de trong."
         });
     }
 
-    var newEvent = new ShipmentEvent(
-        status,
-        request.Location.Trim(),
-        DateTimeOffset.UtcNow,
-        request.Description ?? "Cap nhat hanh trinh."
-    );
-
-    lock (shipment.History)
+    var newEvent = new ShipmentEvent
     {
-        shipment.CurrentStatus = status;
-        shipment.CurrentLocation = request.Location.Trim();
+        ShipmentId = shipment.Id,
+        Status = status,
+        Location = request.Location.Trim(),
+        OccurredAt = DateTimeOffset.UtcNow,
+        Description = request.Description
+            ?? "Cap nhat hanh trinh."
+    };
 
-        shipment.History.Add(newEvent);
-    }
+    shipment.CurrentStatus = status;
+    shipment.CurrentLocation = request.Location.Trim();
 
-    app.Logger.LogInformation(
-        "Shipment {TrackingCode} changed to {Status}",
-        trackingCode,
-        status);
+    shipment.History.Add(newEvent);
 
-    return (IResult)Results.Ok(shipment);
+    await db.SaveChangesAsync();
+
+    return Results.Ok(shipment);
 });
 
-// 4. Xem lich su hanh trinh
-app.MapGet(
-    "/shipments/{trackingCode}/history",
-    (string trackingCode) =>
+// 4. XEM LICH SU HANH TRINH
+app.MapGet("/shipments/{trackingCode}/history",
+    async Task<IResult> (
+        string trackingCode,
+        AppDbContext db) =>
 {
-    if (!shipments.TryGetValue(
-        trackingCode, out var shipment))
+    var shipmentExists = await db.Shipments
+        .AnyAsync(s => s.TrackingCode == trackingCode);
+
+    if (!shipmentExists)
     {
-        return (IResult)Results.NotFound(new
+        return Results.NotFound(new
         {
             message = "Khong tim thay buu gui."
         });
     }
 
-    lock (shipment.History)
-    {
-        return (IResult)Results.Ok(
-            shipment.History.ToArray());
-    }
+    var history = await db.ShipmentEvents
+        .Where(e => e.Shipment != null &&
+                    e.Shipment.TrackingCode == trackingCode)
+        .OrderBy(e => e.OccurredAt)
+        .AsNoTracking()
+        .ToListAsync();
+
+    return Results.Ok(history);
 });
 
 app.Run();
 
-// ===============================
-// MODELS
-// ===============================
-
-public sealed class Shipment
-{
-    public string TrackingCode { get; set; } = "";
-
-    public string Sender { get; set; } = "";
-
-    public string Recipient { get; set; } = "";
-
-    public string CurrentStatus { get; set; } = "";
-
-    public string CurrentLocation { get; set; } = "";
-
-    public DateTimeOffset CreatedAt { get; set; }
-
-    public List<ShipmentEvent> History { get; set; } = new();
-}
-
-public sealed record ShipmentEvent(
-    string Status,
-    string Location,
-    DateTimeOffset OccurredAt,
-    string Description
-);
-
+// DTO NHAN DU LIEU TU CLIENT
 public sealed record CreateShipmentRequest(
     string Sender,
     string Recipient,
