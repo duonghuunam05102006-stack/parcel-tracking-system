@@ -13,6 +13,8 @@ Hệ thống theo dõi bưu gửi là ứng dụng quản lý và theo dõi hàn
 - RabbitMQ (dự kiến tích hợp)
 - SQL Server (dự kiến tích hợp)
 - Docker (dự kiến triển khai)
+- Entity Framework Core 10
+- Microsoft.EntityFrameworkCore.SqlServer
 
 ## 3. Chức năng
 
