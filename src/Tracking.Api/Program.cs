@@ -2,19 +2,37 @@
 using Microsoft.EntityFrameworkCore;
 using Tracking.Api.Data;
 using Tracking.Api.Models;
+using Tracking.Api.Messaging;
+
+// =============================================
+// 1. CAU HINH UNG DUNG
+// =============================================
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Dang ky SQL Server va Entity Framework Core
+// Ket noi SQL Server
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlServer(
         builder.Configuration.GetConnectionString("DefaultConnection")
     )
 );
 
+// Cau hinh RabbitMQ
+builder.Services.Configure<RabbitMqSettings>(
+    builder.Configuration.GetSection("RabbitMq")
+);
+
+// Dang ky RabbitMQ Publisher
+builder.Services.AddSingleton<
+    IRabbitMqPublisher,
+    RabbitMqPublisher
+>();
+
 var app = builder.Build();
 
-var allowedStatuses = new[]
+// Cac trang thai hop le
+var allowedStatuses = new HashSet<string>(
+    StringComparer.OrdinalIgnoreCase)
 {
     "Created",
     "InTransit",
@@ -23,7 +41,10 @@ var allowedStatuses = new[]
     "Failed"
 };
 
-// Kiem tra Tracking API
+// =============================================
+// 2. KIEM TRA TRACKING API
+// =============================================
+
 app.MapGet("/", () =>
 {
     return Results.Ok(new
@@ -31,16 +52,23 @@ app.MapGet("/", () =>
         service = "Parcel Tracking API",
         status = "Running",
         database = "SQL Server",
-        version = "2.0"
+        messageBroker = "RabbitMQ",
+        version = "3.0"
     });
 });
 
-// 1. TAO BUU GUI
+// =============================================
+// 3. API TAO BUU GUI
+// POST /shipments
+// =============================================
+
 app.MapPost("/shipments",
     async Task<IResult> (
         CreateShipmentRequest request,
-        AppDbContext db) =>
+        AppDbContext db,
+        IRabbitMqPublisher publisher) =>
 {
+    // Kiem tra du lieu
     if (string.IsNullOrWhiteSpace(request.Sender) ||
         string.IsNullOrWhiteSpace(request.Recipient) ||
         string.IsNullOrWhiteSpace(request.Location))
@@ -51,6 +79,7 @@ app.MapPost("/shipments",
         });
     }
 
+    // Sinh ma van don
     string trackingCode;
 
     do
@@ -64,6 +93,7 @@ app.MapPost("/shipments",
 
     var now = DateTimeOffset.UtcNow;
 
+    // Tao doi tuong buu gui
     var shipment = new Shipment
     {
         TrackingCode = trackingCode,
@@ -74,6 +104,7 @@ app.MapPost("/shipments",
         CreatedAt = now
     };
 
+    // Tao lich su ban dau
     shipment.History.Add(new ShipmentEvent
     {
         Status = "Created",
@@ -82,16 +113,61 @@ app.MapPost("/shipments",
         Description = "Buu gui moi duoc tao."
     });
 
+    // Luu vao SQL Server
     db.Shipments.Add(shipment);
 
     await db.SaveChangesAsync();
 
+    app.Logger.LogInformation(
+        "Created shipment {TrackingCode}",
+        trackingCode
+    );
+
+    // Gui su kien sang RabbitMQ
+    try
+    {
+        await publisher.PublishShipmentUpdatedAsync(
+            new ShipmentEventMessage
+            {
+                EventType = "ShipmentCreated",
+                TrackingCode = shipment.TrackingCode,
+                Status = shipment.CurrentStatus,
+                Location = shipment.CurrentLocation,
+                OccurredAt = now,
+                Description = "Buu gui moi duoc tao."
+            }
+        );
+
+        app.Logger.LogInformation(
+            "Published shipment created event {TrackingCode}",
+            trackingCode
+        );
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(
+            ex,
+            "Failed to publish shipment created event {TrackingCode}",
+            trackingCode
+        );
+
+        return Results.Problem(
+            title: "Buu gui da luu nhung khong gui duoc su kien RabbitMQ.",
+            statusCode: 503
+        );
+    }
+
     return Results.Created(
         $"/shipments/{trackingCode}",
-        shipment);
+        shipment
+    );
 });
 
-// 2. TRA CUU BUU GUI
+// =============================================
+// 4. API TRA CUU BUU GUI
+// GET /shipments/{trackingCode}
+// =============================================
+
 app.MapGet("/shipments/{trackingCode}",
     async Task<IResult> (
         string trackingCode,
@@ -101,7 +177,8 @@ app.MapGet("/shipments/{trackingCode}",
         .Include(s => s.History)
         .AsNoTracking()
         .FirstOrDefaultAsync(
-            s => s.TrackingCode == trackingCode);
+            s => s.TrackingCode == trackingCode
+        );
 
     if (shipment == null)
     {
@@ -114,17 +191,24 @@ app.MapGet("/shipments/{trackingCode}",
     return Results.Ok(shipment);
 });
 
-// 3. CAP NHAT TRANG THAI BUU GUI
+// =============================================
+// 5. API CAP NHAT TRANG THAI BUU GUI
+// POST /shipments/{trackingCode}/events
+// =============================================
+
 app.MapPost("/shipments/{trackingCode}/events",
     async Task<IResult> (
         string trackingCode,
         AddShipmentEventRequest request,
-        AppDbContext db) =>
+        AppDbContext db,
+        IRabbitMqPublisher publisher) =>
 {
+    // Tim buu gui trong SQL Server
     var shipment = await db.Shipments
         .Include(s => s.History)
         .FirstOrDefaultAsync(
-            s => s.TrackingCode == trackingCode);
+            s => s.TrackingCode == trackingCode
+        );
 
     if (shipment == null)
     {
@@ -134,11 +218,14 @@ app.MapPost("/shipments/{trackingCode}/events",
         });
     }
 
+    // Kiem tra trang thai
     var status = allowedStatuses.FirstOrDefault(
         s => string.Equals(
             s,
             request.Status?.Trim(),
-            StringComparison.OrdinalIgnoreCase));
+            StringComparison.OrdinalIgnoreCase
+        )
+    );
 
     if (status == null)
     {
@@ -148,6 +235,7 @@ app.MapPost("/shipments/{trackingCode}/events",
         });
     }
 
+    // Kiem tra vi tri
     if (string.IsNullOrWhiteSpace(request.Location))
     {
         return Results.BadRequest(new
@@ -156,36 +244,90 @@ app.MapPost("/shipments/{trackingCode}/events",
         });
     }
 
+    var now = DateTimeOffset.UtcNow;
+
+    // Tao su kien moi
     var newEvent = new ShipmentEvent
     {
         ShipmentId = shipment.Id,
         Status = status,
         Location = request.Location.Trim(),
-        OccurredAt = DateTimeOffset.UtcNow,
-        Description = request.Description
+        OccurredAt = now,
+        Description = request.Description?.Trim()
             ?? "Cap nhat hanh trinh."
     };
 
+    // Cap nhat thong tin hien tai
     shipment.CurrentStatus = status;
     shipment.CurrentLocation = request.Location.Trim();
 
+    // Them lich su
     shipment.History.Add(newEvent);
 
+    // Luu SQL Server truoc
     await db.SaveChangesAsync();
+
+    app.Logger.LogInformation(
+        "Shipment {TrackingCode} updated to {Status}",
+        trackingCode,
+        status
+    );
+
+    // Gui su kien sang RabbitMQ
+    try
+    {
+        await publisher.PublishShipmentUpdatedAsync(
+            new ShipmentEventMessage
+            {
+                EventType = "ShipmentStatusChanged",
+                TrackingCode = shipment.TrackingCode,
+                Status = status,
+                Location = shipment.CurrentLocation,
+                OccurredAt = now,
+                Description = newEvent.Description
+            }
+        );
+
+        app.Logger.LogInformation(
+            "Published shipment update event {TrackingCode}",
+            trackingCode
+        );
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(
+            ex,
+            "Failed to publish shipment update event {TrackingCode}",
+            trackingCode
+        );
+
+        return Results.Problem(
+            title: "Buu gui da duoc cap nhat nhung khong gui duoc su kien RabbitMQ.",
+            statusCode: 503
+        );
+    }
 
     return Results.Ok(shipment);
 });
 
-// 4. XEM LICH SU HANH TRINH
+// =============================================
+// 6. API XEM LICH SU HANH TRINH
+// GET /shipments/{trackingCode}/history
+// =============================================
+
 app.MapGet("/shipments/{trackingCode}/history",
     async Task<IResult> (
         string trackingCode,
         AppDbContext db) =>
 {
-    var shipmentExists = await db.Shipments
-        .AnyAsync(s => s.TrackingCode == trackingCode);
+    // Tim buu gui
+    var shipment = await db.Shipments
+        .AsNoTracking()
+        .FirstOrDefaultAsync(
+            s => s.TrackingCode == trackingCode
+        );
 
-    if (!shipmentExists)
+    if (shipment == null)
     {
         return Results.NotFound(new
         {
@@ -193,9 +335,9 @@ app.MapGet("/shipments/{trackingCode}/history",
         });
     }
 
+    // Lay toan bo lich su
     var history = await db.ShipmentEvents
-        .Where(e => e.Shipment != null &&
-                    e.Shipment.TrackingCode == trackingCode)
+        .Where(e => e.ShipmentId == shipment.Id)
         .OrderBy(e => e.OccurredAt)
         .AsNoTracking()
         .ToListAsync();
@@ -203,9 +345,16 @@ app.MapGet("/shipments/{trackingCode}/history",
     return Results.Ok(history);
 });
 
+// =============================================
+// 7. KHOI DONG UNG DUNG
+// =============================================
+
 app.Run();
 
-// DTO NHAN DU LIEU TU CLIENT
+// =============================================
+// 8. DTO NHAN DU LIEU TU CLIENT
+// =============================================
+
 public sealed record CreateShipmentRequest(
     string Sender,
     string Recipient,
